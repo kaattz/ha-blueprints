@@ -340,9 +340,15 @@ max: 10
 variables:
   motion_keyword: !input 'motion_event_keyword'
   sleep_mode_entity: !input 'helper_sleep_mode'
+  get_up_mode_entity: !input 'helper_get_up_mode'
   cooldown_sec: !input 'cooldown_seconds'
   sleep_start_text: !input 'sleep_start_time'
   sleep_end_text: !input 'sleep_end_time'
+  # 卡死自愈：起夜模式开着、但人仍躺在床上（床压 on）且卧室灯已全关，
+  # 持续超过 get_up_max_minutes 分钟就判定为"误触发卡死"，强制切回睡眠模式。
+  # 之所以需要这个兜底：退出起夜模式只靠 pressure 的 off->on 边沿，
+  # 一旦该边沿被漏掉（例如压力传感器卡住不释放），状态会永久停在起夜模式。
+  get_up_max_minutes: 10
   bedroom_lux_entities: !input 'bedroom_illuminance_sensor'
   bedroom_lux_threshold: !input 'bedroom_illuminance_threshold'
   passage_lux_entities: !input 'path_passage_illuminance_sensor'
@@ -501,6 +507,9 @@ trigger:
 - platform: event
   event_type: automation_reloaded
   id: automation_reload_reconcile
+- platform: time_pattern
+  minutes: '/2'
+  id: stuck_watchdog
 action:
 - choose:
   - conditions:
@@ -741,3 +750,69 @@ action:
         entity_id:
         - !input 'helper_sleep_mode'
         - !input 'helper_get_up_mode'
+  # ---------------------------------------------------------------------------
+  # 卡死自愈兜底（watchdog）
+  # 触发：每 2 分钟轮询（stuck_watchdog）
+  # 判定：起夜模式开着，但人明显还躺在床上 —— 床压在 on、卧室灯全关，
+  #       且这种状态已持续超过 get_up_max_minutes 分钟。
+  # 动作：视作误触发，关掉路径灯并把状态切回睡眠模式。
+  # 说明：不触碰 pressure_off / pressure_on 的正常边沿逻辑，
+  #       也不改变起夜时的即时亮灯（脚落地照样立刻亮）。
+  # ---------------------------------------------------------------------------
+  - conditions:
+    - condition: trigger
+      id: stuck_watchdog
+    - condition: state
+      entity_id: !input 'helper_get_up_mode'
+      state: 'on'
+    - condition: state
+      entity_id: !input 'pressure_sensor'
+      state: 'on'
+    - condition: state
+      entity_id: !input 'bedroom_status_light'
+      state: 'off'
+    - condition: template
+      value_template: >-
+        {% set ent = get_up_mode_entity %}
+        {% if states[ent] is defined and states[ent].last_changed %}
+          {{ (as_timestamp(now()) - as_timestamp(states[ent].last_changed))
+             > (get_up_max_minutes | int) * 60 }}
+        {% else %}
+          false
+        {% endif %}
+    - condition: template
+      value_template: '{{ is_main_window }}'
+    sequence:
+    - service: light.turn_off
+      target: !input 'bedside_lights'
+    - if:
+      - condition: template
+        value_template: '{{ passage_lights_target | length > 0 }}'
+      then:
+      - service: light.turn_off
+        target: !input 'path_passage_lights'
+    - if:
+      - condition: template
+        value_template: '{{ path_a_lights_target | length > 0 }}'
+      then:
+      - service: light.turn_off
+        target: !input 'path_a_lights'
+    - if:
+      - condition: template
+        value_template: '{{ path_b_lights_target | length > 0 }}'
+      then:
+      - service: light.turn_off
+        target: !input 'path_b_lights'
+    - service: input_boolean.turn_off
+      target:
+        entity_id: !input 'helper_get_up_mode'
+    - service: input_boolean.turn_on
+      target:
+        entity_id: !input 'helper_sleep_mode'
+    - service: logbook.log
+      data:
+        name: 智能起夜模式
+        message: >-
+          检测到起夜模式卡死（床压仍为 on 且卧室灯全关超过 {{ get_up_max_minutes }} 分钟），
+          已自动切回睡眠模式。
+        entity_id: !input 'helper_get_up_mode'
