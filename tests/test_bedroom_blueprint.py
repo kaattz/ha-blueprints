@@ -42,11 +42,14 @@ class FakeState:
 
 def render_entry_evidence(
     *,
-    motion_age: int | None = None,
-    door_age: int | None = None,
+    motion_age: float | None = None,
+    door_age: float | None = None,
     indoor_state: str = "on",
     motion_state: str = "off",
     door_state: str = "off",
+    sleeping: bool = False,
+    sleep_entry_mode: str = "restart",
+    timeout: int = 10,
 ) -> bool:
     document = load_blueprint()
     outer_branches = next(action["choose"] for action in document["action"] if "choose" in action)
@@ -91,7 +94,9 @@ def render_entry_evidence(
         "v_bed_sensor": "binary_sensor.indoor",
         "v_motion_outside_list": motion_entities,
         "v_door_list": door_entities,
-        "v_timeout": 10,
+        "is_sleeping": sleeping,
+        "v_sleep_entry_mode": sleep_entry_mode,
+        "v_timeout": timeout,
     }
     rendered = environment.from_string(wait_action["wait_template"]).render(**context)
     return bool(yaml.safe_load(rendered))
@@ -136,14 +141,29 @@ def test_entry_detection_inputs_have_their_own_section() -> None:
     assert "inp_entrance_motion" not in inputs["section_night"]["input"]
 
 
-def test_entry_evidence_degrades_by_configured_sensors() -> None:
+def test_ordinary_entry_ignores_door_and_only_requires_configured_motion() -> None:
     assert render_entry_evidence(motion_age=2, door_age=3) is True
     assert render_entry_evidence(motion_age=2) is True
     assert render_entry_evidence(door_age=3) is True
     assert render_entry_evidence() is True
 
     assert render_entry_evidence(motion_age=11, door_age=3) is False
-    assert render_entry_evidence(motion_age=2, door_age=11) is False
+    assert render_entry_evidence(motion_age=11.85, motion_state="on", door_age=3600,
+                                 door_state="on", sleep_entry_mode="parallel", timeout=15) is True
+    for mode in ("restart", "parallel"):
+        for door in ("on", "off", "unavailable"):
+            options = dict(door_age=3600, door_state=door, sleep_entry_mode=mode)
+            assert render_entry_evidence(**options) is True
+            assert render_entry_evidence(motion_age=2, motion_state="on", **options) is True
+            assert render_entry_evidence(motion_age=11, **options) is False
+
+
+def test_sleeping_entry_keeps_original_door_and_motion_checks() -> None:
+    assert render_entry_evidence(sleeping=True, motion_age=2, door_age=3) is True
+    assert render_entry_evidence(sleeping=True, motion_age=2, door_age=11) is False
+    assert render_entry_evidence(sleeping=True, motion_age=11, door_age=3) is False
+    assert render_entry_evidence(sleeping=True, door_age=11) is False
+    assert render_entry_evidence(sleeping=True, motion_age=2) is True
 
 
 def test_only_real_indoor_off_to_on_starts_ordinary_entry_detection() -> None:

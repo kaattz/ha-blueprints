@@ -61,7 +61,7 @@ blueprint:
               reorder: false
     section_entry_detection:
       name: 进房判定
-      description: 使用可选的门口人体和门磁确认室内人体属于真实进房；条件满足后立即开灯
+      description: 普通进房由室内人体从无人变为有人触发。配置了门口红外时，还需在关联窗口内检测到红外状态变化。
       icon: mdi:door-open
       input:
         inp_entrance_motion:
@@ -79,6 +79,7 @@ blueprint:
               reorder: false
         inp_door:
           name: 卧室门磁 (可选)
+          description: 仅用于睡眠时的夜灯判定，普通进房开灯不检查门磁。
           default: []
           selector:
             entity:
@@ -90,7 +91,7 @@ blueprint:
               reorder: false
         inp_entry_timeout:
           name: 进房信号关联窗口 (秒)
-          description: 门口人体、门磁和室内人体在该时间范围内发生，视为同一次进房；条件满足后立即开灯，不等待该时长结束
+          description: 普通进房用于关联室内人体和门口红外，双信号夜灯用于限制门口红外触发后等待开门的时间。条件满足后立即开灯。
           default: 10
           selector:
             number:
@@ -374,10 +375,10 @@ action:
           - condition: trigger
             id: t_enter
         sequence:
-          # 信号已满足时立即通过，室内人体先触发时最多等待关联窗口。
+          # 普通进房只关联可选的门口红外。原模式夜灯保留门磁确认。
           - wait_template: >
               {% set has_motion = v_motion_outside_list not in [none, [], ""] %}
-              {% set has_door = v_door_list not in [none, [], ""] %}
+              {% set night_doors = v_door_list if is_sleeping and v_sleep_entry_mode != 'parallel' else [] %}
               {% set motion = namespace(recent=false) %}
               {% set door = namespace(recent=false) %}
               {% for entity in expand(v_motion_outside_list) %}
@@ -386,23 +387,14 @@ action:
                   {% set motion.recent = true %}
                 {% endif %}
               {% endfor %}
-              {% for entity in expand(v_door_list) %}
+              {% for entity in expand(night_doors) %}
                 {% set age = as_timestamp(now()) - as_timestamp(entity.last_changed) %}
                 {% if entity.state not in ['unknown', 'unavailable'] and 0 <= age <= (v_timeout | float) %}
                   {% set door.recent = true %}
                 {% endif %}
               {% endfor %}
-              {% if not is_state(v_bed_sensor, 'on') %}
-                true
-              {% elif has_motion and has_door %}
-                {{ motion.recent and door.recent }}
-              {% elif has_motion %}
-                {{ motion.recent }}
-              {% elif has_door %}
-                {{ door.recent }}
-              {% else %}
-                true
-              {% endif %}
+              {{ not is_state(v_bed_sensor, 'on')
+                 or ((not has_motion or motion.recent) and (not night_doors or door.recent)) }}
             timeout:
               seconds: !input inp_entry_timeout
             continue_on_timeout: false
