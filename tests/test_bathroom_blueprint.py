@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 from datetime import datetime, time, timedelta
+from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
 import yaml
-from jinja2 import Environment
-
+from jinja2 import Environment, StrictUndefined
 
 ROOT = Path(__file__).resolve().parents[1]
 BLUEPRINT_PATH = ROOT / "卫生间智能控制.yaml"
@@ -494,3 +496,170 @@ def test_follow_branches_still_turn_on_lights() -> None:
     for trigger_id in ("entry_shower", "entry_zone_a", "entry_zone_b"):
         actions = [step.get("action") for step in entry_light_if(trigger_id)["then"]]
         assert "light.turn_on" in actions, trigger_id
+
+
+# 暖风续开：用真实蓝图中的判定模板回放插座功率变化。
+START = datetime(2026, 12, 20, 21, 0, 14, 323000, tzinfo=TZ)
+HEATING = f"heating:{START.timestamp()}"
+POWER = "sensor.heater_power"
+CYCLE = "input_text.heat_cycle"
+
+
+@lru_cache
+def heat_transition_template():
+    return Environment(undefined=StrictUndefined).from_string(
+        load_blueprint()["variables"]["heater_transition"]
+    )
+
+
+def heat_transition(
+    seconds, old, new, *, cycle=HEATING, active="on", session_start=-1, unit="W",
+    trigger_id="heater_power", helper=CYCLE,
+):
+    def reading(value):
+        return SimpleNamespace(
+            state=str(value), last_changed=START + timedelta(seconds=seconds),
+            attributes={"unit_of_measurement": unit},
+        )
+
+    entities = {
+        ACTIVE_FLAG: SimpleNamespace(state=active, last_changed=START + timedelta(seconds=session_start)),
+        CYCLE: SimpleNamespace(state=cycle),
+    }
+    return heat_transition_template().render(
+        trigger=SimpleNamespace(id=trigger_id, from_state=reading(old), to_state=reading(new)),
+        var_inputs={
+            "input_bool_active": ACTIVE_FLAG,
+            "heater_power_sensor": POWER,
+            "heater_heat_cycle": helper,
+        },
+        states=lambda entity: entities[entity].state,
+        is_state=lambda entity, state: entities[entity].state == state,
+        expand=lambda entity: [entities[entity]],
+        as_timestamp=lambda instant: instant.timestamp(),
+    ).strip()
+
+
+@pytest.mark.parametrize("seconds", [900, 900.614, 903.409, 908.713, 930])
+def test_first_heat_drop_in_inclusive_window(seconds) -> None:
+    assert heat_transition(seconds, 2202, 22) == "cooling"
+    assert heat_transition(seconds, 2202, 1) == "renew"
+
+
+@pytest.mark.parametrize("seconds", [589, 899.999, 930.001, 1200])
+def test_early_or_late_drop_consumes_eligibility(seconds) -> None:
+    assert heat_transition(seconds, 2000, 22) == "done"
+    assert heat_transition(seconds, 2000, 0) == "done"
+    assert heat_transition(910, 22, 0, cycle="done") == "ignore"
+
+
+def test_fan_cooldown_is_not_part_of_heating_duration() -> None:
+    # 12/19 停热在 15:08.713，完全待机已经是 15:30.335。
+    assert heat_transition(908.713, 2013, 19) == "cooling"
+    cooling = f"cooling:{START.timestamp() + 908.713}"
+    assert heat_transition(930.335, 19, 0, cycle=cooling) == "renew"
+    assert heat_transition(932, 0, 1, cycle="done") == "ignore"
+    assert heat_transition(1830, 2200, 20, cycle="done") == "ignore"
+
+
+def test_multiple_fan_readings_do_not_move_the_window() -> None:
+    # 12/18 的插座先报 49 W，然后 20 W，最后 1 W。
+    assert heat_transition(900.614, 2050, 49) == "cooling"
+    cooling = f"cooling:{START.timestamp() + 900.614}"
+    assert heat_transition(911.369, 49, 20, cycle=cooling) == "ignore"
+    assert heat_transition(921.814, 20, 1, cycle=cooling) == "renew"
+    assert heat_transition(990, 20, 1, cycle=cooling) == "done"
+    assert heat_transition(920, 20, 2100, cycle=cooling) == "done"
+
+
+def test_heat_tracking_rejects_invalid_or_unrelated_events() -> None:
+    assert heat_transition(905, 2200, 0, active="off") == "ignore"
+    assert heat_transition(905, 2200, 0, helper=[]) == "ignore"
+    assert heat_transition(905, 2200, 0, session_start=500) == "ignore"
+    assert heat_transition(905, 2200, 0, cycle="unknown") == "ignore"
+    assert heat_transition(905, 2000, "unavailable") == "done"
+    assert heat_transition(905, "unknown", 0) == "done"
+    assert heat_transition(905, 2200, 0, unit="kW") == "done"
+    assert heat_transition(905, 2100, 1800) == "ignore"
+    assert heat_transition(905, 21, 0) == "ignore"
+    assert heat_transition(905, 2100, 1, trigger_id="leave_check") != "ignore"
+
+
+def test_reheat_is_opt_in_and_does_not_restart_unrelated_actions() -> None:
+    doc = load_blueprint()
+    inputs = doc["blueprint"]["input"]["section_heater"]["input"]
+    for key in ("heater_power_sensor", "heater_heat_cycle"):
+        assert inputs[key]["default"] == []
+        assert doc["variables"]["var_inputs"][key] == {"__input__": key}
+    power = next(t for t in doc["trigger"] if t["id"] == "heater_power")
+    assert power["entity_id"] == {"__input__": "heater_power_sensor"}
+    guard = Environment().from_string(doc["condition"][0]["value_template"])
+    for value in ("ignore", "done", "cooling", "renew", "normal"):
+        assert yaml.safe_load(guard.render(heater_transition=value)) is (value != "ignore")
+    assert heat_transition_template().render().strip() == "normal"
+
+
+def test_heating_timestamp_is_saved_alongside_initial_command_only() -> None:
+    modes = next(step for step in branch_for("shower_start")["sequence"] if "choose" in step)
+    heat = modes["choose"][0]["sequence"]
+    env = Environment(undefined=StrictUndefined)
+    stamp = env.from_string(heat[-2]["variables"]["heat_started"]).render(now=lambda: START)
+    start, record = heat[-1]["parallel"]
+    assert start["sequence"][0]["data"]["hvac_mode"] == "heat"
+    assert start["sequence"][1]["action"] == "cover.close_cover"
+    enabled = env.from_string(record["if"][0]["value_template"])
+    for sensor, helper, expected in [(POWER, CYCLE, True), ([], CYCLE, False), (POWER, [], False)]:
+        inputs = {"heater_power_sensor": sensor, "heater_heat_cycle": helper}
+        assert yaml.safe_load(enabled.render(var_inputs=inputs)) is expected
+    save = record["then"][0]
+    assert save["action"] == "input_text.set_value"
+    assert save["target"]["entity_id"] == {"__input__": "heater_heat_cycle"}
+    assert env.from_string(save["data"]["value"]).render(heat_started=stamp) == HEATING
+    assert all(step.get("action") != "input_text.set_value" for step in modes["default"])
+
+
+def test_safety_stop_disarms_reheat_before_power_drops() -> None:
+    seq = branch_for("force_safety_stop")["sequence"]
+    disarm = next(i for i, s in enumerate(seq) if s.get("action") == "input_boolean.turn_off"
+                  and s["target"]["entity_id"] == {"__input__": "input_bool_active"})
+    off = next(i for i, s in enumerate(seq) if s.get("data", {}).get("hvac_mode") == "off")
+    assert disarm < off
+
+
+def test_repeated_water_on_and_ventilation_do_not_override_shower() -> None:
+    def guard(name):
+        return {"condition": "state", "entity_id": {"__input__": "input_bool_active"}, "state": name}
+
+    assert guard("off") in branch_for("shower_start")["conditions"]
+    assert guard("off") in branch_for("toilet_seat_on")["conditions"]
+    entry = next(b for b in choose_branches() if b["conditions"][0]["condition"] == "or")
+    ventilation = next(s for s in entry["sequence"] if any(
+        a.get("data", {}).get("hvac_mode") == "fan_only" for a in s.get("then", [])
+    ))
+    assert guard("off") in ventilation["if"]
+
+
+def test_renew_consumes_cycle_before_rechecking_water_and_standby() -> None:
+    seq = branch_for("heater_power")["sequence"]
+    save = next(i for i, s in enumerate(seq) if s.get("action") == "input_text.set_value")
+    state = Environment(undefined=StrictUndefined).from_string(seq[save]["data"]["value"])
+    assert state.render(heater_transition="renew").strip() == "done"
+    assert state.render(heater_transition="done").strip() == "done"
+    trigger = SimpleNamespace(to_state=SimpleNamespace(last_changed=START))
+    assert state.render(heater_transition="cooling", trigger=trigger,
+                        as_timestamp=lambda t: t.timestamp()).strip() == f"cooling:{START.timestamp()}"
+    assert seq[-1]["action"] == "climate.set_hvac_mode"
+    assert seq[-1]["data"]["hvac_mode"] == "heat"
+    checks = seq[save + 1:-1]
+    renew = Environment().from_string(next(s["value_template"] for s in checks if "renew" in s.get("value_template", "")))
+    for value in ("done", "cooling", "renew"):
+        assert yaml.safe_load(renew.render(heater_transition=value)) is (value == "renew")
+    wait = next(s for s in checks if "wait_template" in s)
+    assert wait["continue_on_timeout"] is False
+    for name, value in (("input_bool_active", "on"), ("water_leak_sensor", "on"), ("heater_climate", "off")):
+        assert {"condition": "state", "entity_id": {"__input__": name}, "state": value} in checks
+    power = Environment().from_string(next(s["value_template"] for s in checks
+                                          if "heater_power_sensor" in s.get("value_template", "")))
+    for watts, expected in [(0, True), (2, True), (22, False), ("unavailable", False)]:
+        result = power.render(var_inputs={"heater_power_sensor": POWER}, states={POWER: watts}.get)
+        assert yaml.safe_load(result) is expected

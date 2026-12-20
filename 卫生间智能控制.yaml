@@ -22,6 +22,9 @@ blueprint:
        - 自动标记“本区域正在洗澡”和“本区域洗澡后续”。
        - 室外温度低于暖风阈值时，开启浴霸 heat 并关闭排气窗。
        - 室外温度不低于暖风阈值时，开启浴霸 fan_only 换气。
+       - 同一次洗澡中途停水再开，不重复发送暖风指令。全区无人且停水后结束本次洗澡。
+       - 选填浴霸功率和续开记录后，首次发出暖风指令满 15 分至 15 分 30 秒停热，且 60 秒内进入待机时，
+         若仍在洗澡并有水，只续开一次。提前或超时停热不续开。窗口内手动关机也可能被判为定时停机。
 
     4. **智能离开**
        - 全区域无人后延时关灯。
@@ -406,6 +409,28 @@ blueprint:
               - climate
               reorder: false
               multiple: false
+        heater_power_sensor:
+          name: 浴霸插座功率（可选，单位 W）
+          description: 与下方续开记录一起配置。适用于加热功率至少 500 W、待机功率不超过 2 W 的浴霸。
+          default: []
+          selector:
+            entity:
+              domain:
+              - sensor
+              device_class:
+              - power
+              reorder: false
+              multiple: false
+        heater_heat_cycle:
+          name: 暖风续开记录（可选）
+          description: 每个卫生间单独选择一个文本辅助项，至少 32 个字符，不设初始值。留空不自动续开。
+          default: []
+          selector:
+            entity:
+              domain:
+              - input_text
+              reorder: false
+              multiple: false
         setting_ventilation_trigger_mode:
           name: 换气触发方式
           default: entry
@@ -517,6 +542,10 @@ trigger:
   for:
     seconds: 3
   id: shower_start
+- platform: state
+  entity_id: !input 'heater_power_sensor'
+  to: null
+  id: heater_power
 - platform: time
   at: !input 'setting_blind_open_time'
   id: trigger_blind_open
@@ -566,6 +595,8 @@ variables:
     zone_b_presence_sensor: !input 'zone_b_presence_sensor'
     toilet_seat_sensor: !input 'toilet_seat_sensor'
     heater_climate: !input 'heater_climate'
+    heater_power_sensor: !input 'heater_power_sensor'
+    heater_heat_cycle: !input 'heater_heat_cycle'
     reference_humidity_sensor: !input 'reference_humidity_sensor'
     bathroom_humidity_sensor: !input 'bathroom_humidity_sensor'
     light_sink_area: !input 'light_sink_area'
@@ -590,6 +621,44 @@ variables:
     cover_window: !input 'cover_window'
     cover_blinds: !input 'cover_blinds'
     debug_enabled: !input 'debug_enabled'
+  # 只处理本次洗澡的首个降功率事件，以及之后的待机。记录跨人体、停水等触发保留。
+  heater_transition: >-
+    {% if trigger is not defined or trigger.id | default('') != 'heater_power' %}
+      normal
+    {% elif var_inputs.heater_heat_cycle is not string or not is_state(var_inputs.input_bool_active, 'on') %}
+      ignore
+    {% else %}
+      {% set phase, _, stamp = states(var_inputs.heater_heat_cycle).partition(':') %}
+      {% set since = stamp | float(0) %}
+      {% set active = expand(var_inputs.input_bool_active) | first %}
+      {% if phase not in ['heating', 'cooling'] or since < as_timestamp(active.last_changed) %}
+        ignore
+      {% elif trigger.from_state is none or trigger.to_state is none
+              or trigger.to_state.attributes.get('unit_of_measurement') != 'W' %}
+        done
+      {% else %}
+        {% set old = trigger.from_state.state | float(-1) %}
+        {% set power = trigger.to_state.state | float(-1) %}
+        {% set elapsed = as_timestamp(trigger.to_state.last_changed) - since %}
+        {% if old < 0 or power < 0 or elapsed < 0 %}
+          done
+        {% elif phase == 'heating' %}
+          {% if old >= 500 and power < 500 %}
+            {{ ('renew' if power <= 2 else 'cooling') if 900 <= elapsed <= 930 else 'done' }}
+          {% else %}
+            ignore
+          {% endif %}
+        {% elif elapsed > 60 or power >= 500 %}
+          done
+        {% else %}
+          {{ 'renew' if power <= 2 else 'ignore' }}
+        {% endif %}
+      {% endif %}
+    {% endif %}
+# 先过滤无关读数，防止 restart 打断关灯延时、除湿或安全关机。
+condition:
+- condition: template
+  value_template: "{{ heater_transition != 'ignore' }}"
 action:
 - choose:
   - conditions:
@@ -623,6 +692,10 @@ action:
           name: 卫生间智能控制[调试]
           message: 触发 force_safety_stop，开始安全熔断。
           entity_id: !input 'input_bool_post'
+    # 先结束本次洗澡，熔断产生的功率下降就不会触发续开或打断关机。
+    - action: input_boolean.turn_off
+      target:
+        entity_id: !input 'input_bool_active'
     - action: climate.set_hvac_mode
       target:
         entity_id: !input 'heater_climate'
@@ -631,9 +704,6 @@ action:
     - action: input_boolean.turn_off
       target:
         entity_id: !input 'input_bool_post'
-    - action: input_boolean.turn_off
-      target:
-        entity_id: !input 'input_bool_active'
     - action: input_boolean.turn_off
       target:
         entity_id: !input 'input_bool_window_manual_close_lock'
@@ -678,7 +748,43 @@ action:
             entity_id: !input 'cover_window'
   - conditions:
     - condition: trigger
+      id: heater_power
+    sequence:
+    # 先消耗资格，水已停、状态异常或后续动作被打断时也不能补发。
+    - action: input_text.set_value
+      target:
+        entity_id: !input 'heater_heat_cycle'
+      data:
+        value: >-
+          {{ 'cooling:' ~ as_timestamp(trigger.to_state.last_changed) if heater_transition == 'cooling' else 'done' }}
+    - condition: template
+      value_template: "{{ heater_transition == 'renew' }}"
+    # 模板浴霸的 off 状态可能比插座读数晚几个毫秒。
+    - wait_template: "{{ is_state(var_inputs.heater_climate, 'off') }}"
+      timeout: '00:00:05'
+      continue_on_timeout: false
+    - condition: state
+      entity_id: !input 'input_bool_active'
+      state: 'on'
+    - condition: state
+      entity_id: !input 'water_leak_sensor'
+      state: 'on'
+    - condition: state
+      entity_id: !input 'heater_climate'
+      state: 'off'
+    - condition: template
+      value_template: "{{ 0 <= states(var_inputs.heater_power_sensor) | float(-1) <= 2 }}"
+    - action: climate.set_hvac_mode
+      target:
+        entity_id: !input 'heater_climate'
+      data:
+        hvac_mode: heat
+  - conditions:
+    - condition: trigger
       id: shower_start
+    - condition: state
+      entity_id: !input 'input_bool_active'
+      state: 'off'
     sequence:
     - if:
       - condition: template
@@ -716,14 +822,28 @@ action:
               message: |
                 洗澡开始且室外温度低于自动暖风阈值， 将执行：浴霸 heat + 关闭排气窗。
               entity_id: !input 'heater_climate'
-        - action: climate.set_hvac_mode
-          target:
-            entity_id: !input 'heater_climate'
-          data:
-            hvac_mode: heat
-        - action: cover.close_cover
-          target:
-            entity_id: !input 'cover_window'
+        - variables:
+            heat_started: "{{ now().timestamp() }}"
+        # 记录不等红外脚本返回。可选记录写入失败也不能阻塞首次取暖、关窗。
+        - parallel:
+          - sequence:
+            - action: climate.set_hvac_mode
+              target:
+                entity_id: !input 'heater_climate'
+              data:
+                hvac_mode: heat
+            - action: cover.close_cover
+              target:
+                entity_id: !input 'cover_window'
+          - if:
+            - condition: template
+              value_template: "{{ var_inputs.heater_power_sensor is string and var_inputs.heater_heat_cycle is string }}"
+            then:
+            - action: input_text.set_value
+              target:
+                entity_id: !input 'heater_heat_cycle'
+              data:
+                value: "heating:{{ heat_started }}"
       default:
       - if:
         - condition: template
@@ -770,6 +890,9 @@ action:
         target:
           entity_id: !input 'switch_pump'
     - if:
+      - condition: state
+        entity_id: !input 'input_bool_active'
+        state: 'off'
       - condition: template
         value_template: |
           {{ var_inputs.setting_ventilation_trigger_mode == 'entry'
@@ -912,6 +1035,9 @@ action:
   - conditions:
     - condition: trigger
       id: toilet_seat_on
+    - condition: state
+      entity_id: !input 'input_bool_active'
+      state: 'off'
     - condition: template
       value_template: '{{ var_inputs.setting_ventilation_trigger_mode == ''seat'' }}'
     - condition: template
