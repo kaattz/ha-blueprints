@@ -7,7 +7,7 @@ blueprint:
     ### 核心功能
     1. **主区域控制**
        - 进门自动开主灯。
-       - 低温自动开启循环泵。
+       - 低温自动预热。共用循环泵的卫生间可选择同一个预热脚本，限制自动启动频率。
        - 浴霸换气支持两种触发方式：
          - 进卫生间即换气。
          - 智能马桶就座后才换气。
@@ -279,6 +279,25 @@ blueprint:
               step: 0.5
               unit_of_measurement: min
               mode: slider
+        pump_min_start_interval:
+          name: 循环泵最小启动间隔 (分钟)
+          description: 0 保持原来的自动开泵方式。大于 0 时请选下方脚本。从开泵确认起计时，提前关泵不重置，到期不补开。手动操作不受限。
+          default: 0
+          selector:
+            number:
+              min: 0
+              max: 60
+              step: 1
+              unit_of_measurement: min
+              mode: box
+        pump_preheat_script:
+          name: 循环泵共享预热脚本
+          description: 使用仓库 scripts/circulation_pump_preheat.yaml 创建脚本并配置可恢复的计时器。共用一台泵的卫生间请选择同一个脚本并设置相同间隔。
+          default: []
+          selector:
+            entity:
+              domain: script
+              multiple: false
         cover_blinds:
           name: 百叶帘
           selector:
@@ -597,6 +616,8 @@ variables:
     heater_climate: !input 'heater_climate'
     heater_power_sensor: !input 'heater_power_sensor'
     heater_heat_cycle: !input 'heater_heat_cycle'
+    pump_min_start_interval: !input 'pump_min_start_interval'
+    pump_preheat_script: !input 'pump_preheat_script'
     reference_humidity_sensor: !input 'reference_humidity_sensor'
     bathroom_humidity_sensor: !input 'bathroom_humidity_sensor'
     light_sink_area: !input 'light_sink_area'
@@ -877,18 +898,43 @@ action:
         entity_id: !input 'weather_temp_sensor'
         below: !input 'setting_pump_temp_threshold'
       then:
-      - if:
-        - condition: template
-          value_template: '{{ var_inputs.debug_enabled }}'
-        then:
-        - action: logbook.log
+      - choose:
+        - conditions:
+          - condition: template
+            value_template: '{{ var_inputs.pump_min_start_interval == 0 }}'
+          sequence:
+          - if:
+            - condition: template
+              value_template: '{{ var_inputs.debug_enabled }}'
+            then:
+            - action: logbook.log
+              data:
+                name: 卫生间智能控制[调试]
+                message: 区域进入触发，室外温度较低，开启循环泵。
+                entity_id: !input 'switch_pump'
+          - action: switch.turn_on
+            target:
+              entity_id: !input 'switch_pump'
+        - conditions:
+          - condition: template
+            value_template: >-
+              {{ var_inputs.pump_preheat_script is string
+                 and states(var_inputs.pump_preheat_script) in ['on', 'off'] }}
+          sequence:
+          - action: script.turn_on
+            continue_on_error: true
+            target:
+              entity_id: !input 'pump_preheat_script'
+            data:
+              variables:
+                pump: !input 'switch_pump'
+                interval_minutes: !input 'pump_min_start_interval'
+        default:
+        - action: system_log.write
+          continue_on_error: true
           data:
-            name: 卫生间智能控制[调试]
-            message: 区域进入触发，室外温度较低，开启循环泵。
-            entity_id: !input 'switch_pump'
-      - action: switch.turn_on
-        target:
-          entity_id: !input 'switch_pump'
+            level: error
+            message: 卫生间已启用循环泵启动间隔，但共享预热脚本未选择或不可用，已跳过本次自动预热。
     - if:
       - condition: state
         entity_id: !input 'input_bool_active'

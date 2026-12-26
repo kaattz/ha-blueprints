@@ -1,0 +1,82 @@
+alias: 循环泵共享预热
+description: >-
+  每台循环泵使用一个独立脚本和一个开启了“恢复”的计时器。
+  将 interval_timer 改为该计时器的实体 ID，在各卫生间蓝图里选同一个脚本。
+  此脚本只处理自动预热，关泵仍由原自动化负责。
+mode: single
+max_exceeded: silent
+fields:
+  pump:
+    name: 循环泵开关
+    required: true
+    selector:
+      entity:
+        domain: switch
+  interval_minutes:
+    name: 最小启动间隔
+    required: true
+    selector:
+      number:
+        min: 1
+        max: 60
+        step: 1
+        unit_of_measurement: min
+        mode: box
+sequence:
+  - variables:
+      interval_timer: timer.circulation_pump_preheat_interval
+  - if: "{{ interval_minutes is not number or not 1 <= interval_minutes <= 60 }}"
+    then:
+      - stop: 循环泵启动间隔应为 1 至 60 分钟，已跳过预热。
+        error: true
+  - if: >-
+      {{ states(interval_timer) not in ['idle', 'active']
+         or state_attr(interval_timer, 'restore') != true }}
+    then:
+      - action: system_log.write
+        data:
+          level: error
+          message: "循环泵未预热，请检查 {{ interval_timer }} 的可用性、暂停状态和恢复设置。"
+      - stop: 循环泵计时器不可用、已暂停或未开启恢复，已跳过预热。
+        error: true
+  - condition: template
+    value_template: "{{ is_state(interval_timer, 'idle') and not is_state(pump, 'on') }}"
+  - if: "{{ not is_state(pump, 'off') }}"
+    then:
+      - action: system_log.write
+        data:
+          level: error
+          message: "循环泵 {{ pump }} 状态不可用，已跳过预热。"
+      - stop: 循环泵开关状态不可用，已跳过预热。
+        error: true
+  - action: switch.turn_on
+    target:
+      entity_id: "{{ pump }}"
+  - wait_template: "{{ is_state(pump, 'on') }}"
+    timeout: "00:00:10"
+    continue_on_timeout: true
+  - if: "{{ not wait.completed }}"
+    then:
+      - action: system_log.write
+        data:
+          level: error
+          message: "10 秒内未确认 {{ pump }} 已开启，未启动间隔计时。"
+      - stop: 10 秒内未确认循环泵已开启，未启动间隔计时。
+        error: true
+  # HA 计时器从当前整秒起算。按开泵回读的时间对齐到期点，扣除服务返回耗时。
+  - action: timer.start
+    target:
+      entity_id: "{{ interval_timer }}"
+    data:
+      duration:
+        seconds: >-
+          {{ interval_minutes * 60 + as_timestamp(states[pump].last_changed)
+             - (as_timestamp(now()) | int) }}
+  - if: "{{ not is_state(interval_timer, 'active') }}"
+    then:
+      - action: system_log.write
+        data:
+          level: error
+          message: "循环泵 {{ pump }} 已开启，但 {{ interval_timer }} 未启动。"
+      - stop: 循环泵已开启，但间隔计时未启动，请检查计时器。
+        error: true

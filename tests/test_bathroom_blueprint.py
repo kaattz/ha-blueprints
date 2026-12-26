@@ -203,6 +203,120 @@ def choose_branches() -> list[dict]:
     return load_blueprint()["action"][0]["choose"]
 
 
+def pump_script() -> dict:
+    path = ROOT / "scripts" / "circulation_pump_preheat.yaml"
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def test_shared_pump_preserves_direct_start_and_shutoff_rules() -> None:
+    doc = load_blueprint()
+    inputs = doc["blueprint"]["input"]["section_env"]["input"]
+    assert inputs["pump_min_start_interval"]["default"] == 0
+    assert inputs["pump_preheat_script"]["default"] == []
+    for key in ("pump_min_start_interval", "pump_preheat_script"):
+        assert doc["variables"]["var_inputs"][key] == {"__input__": key}
+    entry = next(b for b in choose_branches() if b["conditions"][0]["condition"] == "or")
+    assert {c["id"] for c in entry["conditions"][0]["conditions"]} == {
+        "entry_main", "entry_shower", "entry_zone_a", "entry_zone_b",
+    }
+    preheat = entry["sequence"][0]
+    assert preheat["if"] == [{
+        "condition": "numeric_state",
+        "entity_id": {"__input__": "weather_temp_sensor"},
+        "below": {"__input__": "setting_pump_temp_threshold"},
+    }]
+    choice = preheat["then"][0]
+    direct, shared = choice["choose"]
+    env = Environment(undefined=StrictUndefined)
+    direct_guard = env.from_string(direct["conditions"][0]["value_template"])
+    for minutes in (0, 10, 15):
+        assert yaml.safe_load(direct_guard.render(
+            var_inputs={"pump_min_start_interval": minutes}
+        )) is (minutes == 0)
+    assert direct["sequence"][-1]["action"] == "switch.turn_on"
+    check_script = env.from_string(shared["conditions"][0]["value_template"])
+    for script, status, valid in [([], None, False), ("script.p", "unavailable", False),
+                                  ("script.p", "off", True), ("script.p", "on", True)]:
+        assert yaml.safe_load(check_script.render(
+            var_inputs={"pump_preheat_script": script}, states=lambda _: status
+        )) is valid
+    assert choice["default"][0]["action"] == "system_log.write"
+    call, = shared["sequence"]
+    assert call["action"] == "script.turn_on" and call["continue_on_error"]
+    assert call["target"]["entity_id"] == {"__input__": "pump_preheat_script"}
+    assert call["data"]["variables"] == {
+        "pump": {"__input__": "switch_pump"},
+        "interval_minutes": {"__input__": "pump_min_start_interval"},
+    }
+    timeout = next(t for t in doc["trigger"] if t["id"] == "pump_timeout")
+    assert timeout["for"] == {"minutes": {"__input__": "pump_max_runtime"}}
+    assert inputs["pump_max_runtime"]["default"] == 1
+    for trigger in ("pump_timeout", "leave_check"):
+        assert contains_action(branch_for(trigger), "switch.turn_off")
+
+
+@pytest.mark.parametrize("minutes", [1, 10, 15])
+def test_pump_interval_starts_at_confirmation_and_survives_early_off(minutes) -> None:
+    script = pump_script()
+    assert script["mode"] == "single"  # 主卫、外卫并发时，第二个请求不排队
+    seq = script["sequence"]
+    gate = next(s["value_template"] for s in seq if s.get("condition") == "template")
+    env = Environment(undefined=StrictUndefined)
+    idle = env.from_string(gate)
+    timer = seq[0]["variables"]["interval_timer"]
+    pump = "switch.pump"
+
+    def allowed(timer_state, pump_state):
+        states = {timer: timer_state, pump: pump_state}
+        return yaml.safe_load(idle.render(
+            interval_timer=timer, pump=pump, is_state=lambda key, state: states[key] == state
+        ))
+
+    assert not allowed("idle", "on")  # 手动已开，既不重发也不启动计时
+    assert allowed("idle", "off")
+    start = next(s for s in seq if s.get("action") == "timer.start")
+    duration = env.from_string(start["data"]["duration"]["seconds"])
+    # 设备已开，服务晚 2 秒才返回。HA Timer 从当前整秒计时。
+    returned = START + timedelta(seconds=2)
+    seconds = float(duration.render(
+        pump=pump, states={pump: SimpleNamespace(last_changed=START)},
+        now=lambda: returned, as_timestamp=datetime.timestamp, interval_minutes=minutes,
+    ))
+    deadline = returned.replace(microsecond=0) + timedelta(seconds=seconds)
+    assert deadline == START + timedelta(minutes=minutes)
+    for elapsed in (15, minutes * 60 - 1, minutes * 60):
+        restored = "active" if START + timedelta(seconds=elapsed) < deadline else "idle"
+        assert allowed(restored, "off") is (elapsed == minutes * 60)
+    assert [s["action"] for s in seq if "action" in s] == ["switch.turn_on", "timer.start"]
+
+
+def test_pump_preheat_rejects_failed_timer_and_unconfirmed_start() -> None:
+    seq = pump_script()["sequence"]
+    env = Environment(undefined=StrictUndefined)
+    on = next(i for i, s in enumerate(seq) if s.get("action") == "switch.turn_on")
+    timer = next(i for i, s in enumerate(seq) if s.get("action") == "timer.start")
+    check = next(s for s in seq[:on] if "restore" in s.get("if", ""))
+    assert check["then"][0]["action"] == "system_log.write"
+    assert check["then"][-1]["error"]
+    for status, restore, error in [("idle", False, True), ("unavailable", True, True),
+                                    ("paused", True, True), ("active", True, False),
+                                    ("idle", True, False)]:
+        assert yaml.safe_load(env.from_string(check["if"]).render(
+            interval_timer="timer.p", states=lambda _: status, state_attr=lambda *_: restore,
+        )) is error
+    wait, timeout = seq[on + 1:timer]
+    assert wait["timeout"] and wait["continue_on_timeout"]
+    for success in (False, True):
+        assert yaml.safe_load(env.from_string(wait["wait_template"]).render(
+            pump="switch.p", is_state=lambda key, state: success and state == "on",
+        )) is success
+        assert yaml.safe_load(env.from_string(timeout["if"]).render(
+            wait={"completed": success},
+        )) is not success
+    assert timeout["then"][0]["action"] == "system_log.write"
+    assert timeout["then"][-1]["error"]
+
+
 def branch_for(trigger_id: str) -> dict:
     for branch in choose_branches():
         for condition in branch.get("conditions", []):
