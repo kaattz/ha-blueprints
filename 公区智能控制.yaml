@@ -479,4 +479,3 @@ actions:
               entity_id: "{{ hvac_target_entity }}"
 
 mode: restart
-max_exceeded: silent

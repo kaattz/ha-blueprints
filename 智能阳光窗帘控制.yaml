@@ -194,7 +194,6 @@ blueprint:
           reorder: false
           multiple: false
 mode: restart
-max_exceeded: silent
 
 trigger_variables:
   lux_sensor_entity: !input lux_sensor

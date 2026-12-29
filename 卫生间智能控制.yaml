@@ -296,8 +296,10 @@ blueprint:
           default: []
           selector:
             entity:
-              domain: script
+              domain:
+              - script
               multiple: false
+              reorder: false
         cover_blinds:
           name: 百叶帘
           selector:
@@ -502,7 +504,6 @@ blueprint:
             boolean: {}
   source_url: https://github.com/kaattz/ha-blueprints/blob/main/%E5%8D%AB%E7%94%9F%E9%97%B4%E6%99%BA%E8%83%BD%E6%8E%A7%E5%88%B6.yaml
 mode: restart
-max_exceeded: silent
 trigger_variables:
   tv_window_auto_close: !input 'setting_window_auto_close'
   tv_window_close_time: !input 'setting_window_close_time'

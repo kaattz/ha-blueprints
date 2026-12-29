@@ -73,7 +73,6 @@ blueprint:
         duration:
           enable_second: true
 mode: restart
-max_exceeded: silent
 
 trigger:
   # 触发器 1: 电量低，开始充电
